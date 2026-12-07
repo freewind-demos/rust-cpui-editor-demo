@@ -469,16 +469,16 @@ fn handle_builtin_editor_shortcut(
             true
         }
         KeyCode::Char('c') if is_cmd && !s_shift => {
-            if let Some(text) = ed.selected_text_for_copy() {
-                ui.copy_text(&text);
-                ed.status = String::from("已复制");
-            }
+            // 无选区时也要写入系统剪贴板：复制当前整行
+            let text = ed.selected_text_for_copy();
+            ui.copy_text(&text);
+            ed.status = String::from("已复制");
             true
         }
         KeyCode::Char('x') if is_cmd && !s_shift => {
-            if let Some(text) = ed.cut_selections() {
-                ui.copy_text(&text);
-            }
+            // 无选区时同样先写剪贴板，再按整行删除
+            let text = ed.cut_selections();
+            ui.copy_text(&text);
             true
         }
         KeyCode::Char('a') if is_cmd && !s_shift => {

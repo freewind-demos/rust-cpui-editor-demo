@@ -844,24 +844,44 @@ impl Editor {
         }
     }
 
-    /// 读取所有非空选区拼接后的文本（供复制到系统剪贴板）。
-    pub fn selected_text_for_copy(&self) -> Option<String> {
-        let parts: Vec<&str> = self
+    /// 判断是否存在非空选区。
+    pub fn has_any_selection(&self) -> bool {
+        self.cursors.iter().any(|c| !c.is_empty())
+    }
+
+    /// 读取应写入系统剪贴板的文本：有非空选区时按选区顺序拼接；
+    /// 全部光标折叠时按 IDEA 惯例复制去重后的整行，每行带末尾换行。
+    pub fn selected_text_for_copy(&self) -> String {
+        let parts: Vec<String> = self
             .cursors
             .iter()
             .filter(|c| !c.is_empty())
-            .map(|c| &self.text[c.range()])
+            .map(|c| self.text[c.range()].to_string())
             .collect();
-        if parts.is_empty() {
-            None
-        } else {
-            Some(parts.join("\n"))
+        if !parts.is_empty() {
+            return parts.join("\n");
         }
+        // 完全空文档没有可复制的行内容
+        if self.text.is_empty() {
+            return String::new();
+        }
+        let all: Vec<&str> = self.text.split('\n').collect();
+        let lines: Vec<&str> = self
+            .unique_selected_lines()
+            .iter()
+            .filter_map(|line| all.get(*line).copied())
+            .collect();
+        format!("{}\n", lines.join("\n"))
     }
 
-    /// 剪切全部非空选区并删去对应内容，返回写入系统剪贴板的文本。
-    pub fn cut_selections(&mut self) -> Option<String> {
-        let copied = self.selected_text_for_copy()?;
+    /// 剪切与复制共用同一套剪贴板文本：全部折叠时删整行，有选区时只删非空区间。
+    pub fn cut_selections(&mut self) -> String {
+        let copied = self.selected_text_for_copy();
+        if !self.has_any_selection() {
+            self.delete_lines();
+            self.status = String::from("剪切整行");
+            return copied;
+        }
         self.edit(|ed| {
             let norm = std::mem::take(&mut ed.cursors);
             let mut text = std::mem::take(&mut ed.text);
@@ -876,6 +896,7 @@ impl Editor {
                     text.replace_range(s..e, "");
                     delta -= (e - s) as isize;
                 }
+                // 折叠光标不删除字符，只随前面的删除左移
                 next.push(Cursor::new(s));
             }
 
@@ -883,7 +904,7 @@ impl Editor {
             ed.cursors = next;
             ed.status = String::from("剪切");
         });
-        Some(copied)
+        copied
     }
 
     /// 全选全文。
@@ -2547,5 +2568,91 @@ mod tests {
         assert_eq!(ed.main_cursor().head, line2);
         assert!(line_content_end_in(&ed.text, &ed.line_range(line1)) >= line1);
         assert!(line_content_end_in(&ed.text, &ed.line_range(line2)) >= line2);
+    }
+
+    #[test]
+    fn copy_line_without_selection_includes_trailing_newline() {
+        let mut ed = Editor::default();
+        ed.text = String::from("alpha\nbeta\ngamma");
+        ed.cursors = vec![Cursor::new(8)];
+        assert_eq!(ed.selected_text_for_copy(), "beta\n");
+        assert_eq!(ed.text, "alpha\nbeta\ngamma");
+        assert_eq!(ed.cursors[0].head, 8);
+    }
+
+    #[test]
+    fn copy_without_selection_deduplicates_same_line() {
+        let mut ed = Editor::default();
+        ed.text = String::from("alpha\nbeta");
+        ed.cursors = vec![Cursor::new(1), Cursor::new(3)];
+        assert_eq!(ed.selected_text_for_copy(), "alpha\n");
+    }
+
+    #[test]
+    fn copy_without_selection_orders_cross_lines() {
+        let mut ed = Editor::default();
+        ed.text = String::from("alpha\nbeta\ngamma");
+        ed.cursors = vec![Cursor::new(8), Cursor::new(1)];
+        assert_eq!(ed.selected_text_for_copy(), "alpha\nbeta\n");
+    }
+
+    #[test]
+    fn copy_empty_document_returns_empty_string() {
+        let mut ed = Editor::default();
+        ed.text.clear();
+        ed.cursors = vec![Cursor::new(0)];
+        assert_eq!(ed.selected_text_for_copy(), "");
+    }
+
+    #[test]
+    fn copy_with_non_empty_selections_joins_with_newline() {
+        let mut ed = Editor::default();
+        ed.text = String::from("alpha\nbeta");
+        ed.cursors = vec![
+            Cursor { anchor: 0, head: 5 },
+            Cursor {
+                anchor: 6,
+                head: 10,
+            },
+        ];
+        assert_eq!(ed.selected_text_for_copy(), "alpha\nbeta");
+    }
+
+    #[test]
+    fn cut_line_without_selection_deletes_line_and_undo_restores() {
+        let mut ed = Editor::default();
+        ed.text = String::from("alpha\nbeta\ngamma");
+        ed.cursors = vec![Cursor::new(8)];
+        assert_eq!(ed.cut_selections(), "beta\n");
+        assert_eq!(ed.text, "alpha\ngamma");
+        assert_eq!(ed.cursors[0].head, 8);
+        assert_eq!(ed.status, "剪切整行");
+        ed.undo();
+        assert_eq!(ed.text, "alpha\nbeta\ngamma");
+        assert_eq!(ed.cursors[0].head, 8);
+    }
+
+    #[test]
+    fn cut_with_selection_keeps_collapsed_caret_without_extra_backspace() {
+        let mut ed = Editor::default();
+        ed.text = String::from("abcdef");
+        ed.cursors = vec![Cursor { anchor: 0, head: 2 }, Cursor::new(4)];
+        assert_eq!(ed.cut_selections(), "ab");
+        assert_eq!(ed.text, "cdef");
+        assert_eq!(ed.cursors[0].head, 0);
+        assert_eq!(ed.cursors[1].head, 2);
+    }
+
+    #[test]
+    fn cut_multiple_lines_without_selection_and_undo() {
+        let mut ed = Editor::default();
+        ed.text = String::from("alpha\nbeta\ngamma");
+        ed.cursors = vec![Cursor::new(1), Cursor::new(8)];
+        assert_eq!(ed.cut_selections(), "alpha\nbeta\n");
+        assert_eq!(ed.text, "gamma");
+        ed.undo();
+        assert_eq!(ed.text, "alpha\nbeta\ngamma");
+        assert_eq!(ed.cursors[0].head, 1);
+        assert_eq!(ed.cursors[1].head, 8);
     }
 }
