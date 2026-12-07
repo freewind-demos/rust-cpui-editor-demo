@@ -339,9 +339,7 @@ impl EditorApp {
 
         let line_start = self.editor.line_start_index(row);
         let lr = self.editor.line_range(line_start);
-        let line_end = self.editor.text[..lr.end]
-            .trim_end_matches(['\n', '\r'])
-            .len();
+        let line_end = editor::line_content_end_in(&self.editor.text, &lr);
         let line_slice = &self.editor.text[line_start..line_end];
 
         let target_x = (local_x - GUTTER_W - PAD_X + self.scroll_x).max(0.0);

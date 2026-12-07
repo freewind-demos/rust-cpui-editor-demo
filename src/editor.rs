@@ -528,7 +528,7 @@ impl Editor {
         let mut next = Vec::with_capacity(self.cursors.len());
         for c in &self.cursors {
             let r = self.line_range(c.head);
-            let target = self.text[..r.end].trim_end_matches(['\n', '\r']).len();
+            let target = line_content_end_in(&self.text, &r);
             let mut updated = *c;
             update_cursor_pos(&mut updated, target, extend);
             next.push(updated);
@@ -1020,7 +1020,7 @@ impl Editor {
                 let start1 = line_start_in(&text, line);
                 let r1 = line_range_in(&text, start1);
                 if line + 1 >= total_lines {
-                    carets.push(text[..r1.end].trim_end_matches(['\n', '\r']).len());
+                    carets.push(line_content_end_in(&text, &r1));
                     continue;
                 }
                 let start2 = line_start_in(&text, line + 1);
@@ -2197,9 +2197,13 @@ fn line_indent_in(text: &str, offset: usize) -> String {
         .collect()
 }
 
+pub(crate) fn line_content_end_in(text: &str, r: &std::ops::Range<usize>) -> usize {
+    r.start + text[r.start..r.end].trim_end_matches(['\n', '\r']).len()
+}
+
 fn col_to_byte_in(text: &str, line_start: usize, col: usize) -> usize {
     let r = line_range_in(text, line_start);
-    let visible_end = text[..r.end].trim_end_matches(['\n', '\r']).len();
+    let visible_end = line_content_end_in(text, &r);
     text[r.start..visible_end]
         .char_indices()
         .nth(col)
@@ -2528,5 +2532,20 @@ mod tests {
         assert!(ed.main_cursor().head > after_first);
         ed.apply(Action::PrevOutlineItem, false);
         assert_eq!(ed.main_cursor().head, after_first);
+    }
+
+    #[test]
+    fn consecutive_blank_lines_do_not_panic_or_underflow_line_end() {
+        let mut ed = Editor::default();
+        ed.text = String::from("alpha\n\n\nbeta\n");
+        ed.refresh_after_text_change();
+        let line1 = ed.line_start_index(1);
+        let line2 = ed.line_start_index(2);
+        assert_eq!(col_to_byte_in(&ed.text, line2, 4), line2);
+        ed.cursors = vec![Cursor::new(line2)];
+        ed.apply(Action::MoveToLineEnd, false);
+        assert_eq!(ed.main_cursor().head, line2);
+        assert!(line_content_end_in(&ed.text, &ed.line_range(line1)) >= line1);
+        assert!(line_content_end_in(&ed.text, &ed.line_range(line2)) >= line2);
     }
 }
