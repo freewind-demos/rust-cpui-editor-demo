@@ -329,7 +329,9 @@ impl AstEngine {
             candidates.push(word);
         }
 
-        // 2. 沿 Tree-sitter 祖先链向上收集全部语义节点及定界符内部区域。
+        let mut ast_and_bracket_candidates: Vec<Range<usize>> = Vec::new();
+
+        // 2. 沿 Tree-sitter 祖先链向上收集全部语义节点及定界符内部区域（跳过单字符匿名标点叶节点）。
         if self.lang.capabilities().ast
             && let Some(root) = self.tree.as_ref().map(|t| t.root_node())
         {
@@ -337,7 +339,7 @@ impl AstEngine {
             if let Some(n) = root.descendant_for_byte_range(cur.start, cur.end) {
                 seeds.push(n);
             }
-            // 光标紧贴在单词右侧时，同时尝试向前退一个字符的节点，避免直接跳到整句。
+            // 光标紧贴在单词/定界符右侧时，同时尝试向前退一个字符的节点，避免直接跳到整句。
             if cur.is_empty() && cur.start > 0 {
                 let prev = prev_char_boundary(text, cur.start);
                 if let Some(n) = root.descendant_for_byte_range(prev, cur.start) {
@@ -345,6 +347,7 @@ impl AstEngine {
                 }
             }
 
+            let bytes = text.as_bytes();
             for seed in seeds {
                 let mut cursor = Some(seed);
                 while let Some(node) = cursor {
@@ -352,24 +355,33 @@ impl AstEngine {
                     let rs = r.start.min(len);
                     let re = r.end.min(len);
                     if rs < re {
-                        candidates.push(rs..re);
-                        // 对成对定界符包裹的结构，额外提供去掉首尾定界符的“内部内容”候选层。
-                        if re - rs >= 2 {
-                            let bytes = text.as_bytes();
-                            let first = bytes[rs];
-                            let last = bytes[re - 1];
-                            let paired = matches!(
-                                (first, last),
-                                (b'{', b'}')
-                                    | (b'(', b')')
-                                    | (b'[', b']')
-                                    | (b'<', b'>')
-                                    | (b'"', b'"')
-                                    | (b'\'', b'\'')
-                                    | (b'`', b'`')
+                        // 跳过单字符匿名标点叶节点（如孤立的 `{` `}` `(` `)` `[` `]` 等），
+                        // 确保光标紧贴括号时优先选中 `{}` 内部或 `{ ... }` 块。
+                        let is_single_anon_punct = !node.is_named()
+                            && re - rs == 1
+                            && matches!(
+                                bytes[rs],
+                                b'{' | b'}' | b'(' | b')' | b'[' | b']' | b'<' | b'>' | b';' | b',' | b'.' | b':'
                             );
-                            if paired && rs + 1 < re - 1 {
-                                candidates.push((rs + 1)..(re - 1));
+                        if !is_single_anon_punct {
+                            ast_and_bracket_candidates.push(rs..re);
+                            // 对成对定界符包裹的结构，额外提供去掉首尾定界符的“内部内容”候选层。
+                            if re - rs >= 2 {
+                                let first = bytes[rs];
+                                let last = bytes[re - 1];
+                                let paired = matches!(
+                                    (first, last),
+                                    (b'{', b'}')
+                                        | (b'(', b')')
+                                        | (b'[', b']')
+                                        | (b'<', b'>')
+                                        | (b'"', b'"')
+                                        | (b'\'', b'\'')
+                                        | (b'`', b'`')
+                                );
+                                if paired && rs + 1 < re - 1 {
+                                    ast_and_bracket_candidates.push((rs + 1)..(re - 1));
+                                }
                             }
                         }
                     }
@@ -379,10 +391,36 @@ impl AstEngine {
         }
 
         // 3. 通用括号对内外层（跳过注释与字符串）。
-        candidates.extend(collect_bracket_pair_ranges(text, &self.cached_non_code));
+        let bracket_pairs = collect_bracket_pair_ranges(text, &self.cached_non_code);
+        ast_and_bracket_candidates.extend(bracket_pairs.iter().cloned());
 
-        // 4. 当前行（去前导空白 + 全行）与自然段落（非 AST 或 Markdown 下作为稳定分层）。
-        collect_line_and_paragraph_candidates(text, cur.start, &mut candidates);
+        candidates.extend(ast_and_bracket_candidates.iter().cloned());
+
+        // 4. 当前行（去前导空白 + 全行）与自然段落：
+        // 若与任意 AST 节点或括号对区间发生跨边界部分重叠，则必须过滤，
+        // 避免跨行块的半截标题行（如 `export class OrderRenderer {`）或尾括号行抢占 `{}` 内部。
+        let mut line_and_para_candidates = Vec::new();
+        collect_line_and_paragraph_candidates(text, cur.start, &mut line_and_para_candidates);
+        for lp in line_and_para_candidates {
+            let trimmed_single_bracket = text
+                .get(lp.clone())
+                .map(|s| s.trim())
+                .is_some_and(|t| matches!(t, "{" | "}" | "(" | ")" | "[" | "]"));
+            if trimmed_single_bracket {
+                continue;
+            }
+            let crosses_ast_or_bracket = ast_and_bracket_candidates.iter().any(|r| {
+                let partial_after_start = r.start > lp.start && r.start < lp.end && r.end > lp.end;
+                let partial_before_end = r.start < lp.start && r.end > lp.start && r.end <= lp.end;
+                partial_after_start || partial_before_end
+            }) || bracket_pairs.iter().any(|r| {
+                (r.start >= lp.start && r.start < lp.end && r.end > lp.end)
+                    || (r.start < lp.start && r.end > lp.start && r.end <= lp.end)
+            });
+            if !crosses_ast_or_bracket {
+                candidates.push(lp);
+            }
+        }
 
         // 5. 兜底整篇文档。
         if len > 0 {
@@ -1520,5 +1558,64 @@ mod tests {
             formatted,
             "fn demo() {\n    // keep \"{\" comment\n    let x = 1;\n}\n"
         );
+    }
+
+    #[test]
+    fn expand_selection_after_open_brace_selects_inner_then_block_not_header_line() {
+        let ts_code = "export class OrderRenderer {\n  format() {}\n}\n";
+        let mut ast = AstEngine::new();
+        ast.set_lang(Lang::TypeScript);
+        ast.parse(ts_code);
+
+        // 光标紧贴 `{` 右侧：`export class OrderRenderer {|`
+        let after_brace = ts_code.find('{').unwrap() + 1;
+        let step1 = ast.expanded_range(ts_code, after_brace..after_brace);
+        assert_eq!(&ts_code[step1.clone()], "\n  format() {}\n");
+
+        let step2 = ast.expanded_range(ts_code, step1);
+        assert_eq!(&ts_code[step2.clone()], "{\n  format() {}\n}");
+
+        let step3 = ast.expanded_range(ts_code, step2);
+        assert_eq!(&ts_code[step3.clone()], "class OrderRenderer {\n  format() {}\n}");
+
+        let step4 = ast.expanded_range(ts_code, step3);
+        assert_eq!(
+            &ts_code[step4],
+            "export class OrderRenderer {\n  format() {}\n}"
+        );
+
+        // 光标紧贴 `{` 左侧：不应选中孤立 `{` 或半截标题行，应直接选中 `{ ... }` 块
+        let before_brace = ts_code.find('{').unwrap();
+        let left_step1 = ast.expanded_range(ts_code, before_brace..before_brace);
+        assert_eq!(&ts_code[left_step1], "{\n  format() {}\n}");
+
+        // 光标紧贴尾 `}` 左侧（仍在 `{}` 内）应先选中 `{}` 内部，再选中 `{ ... }` 块；右侧应直接选中 `{ ... }` 块
+        let before_close = ts_code.rfind('}').unwrap();
+        let close_inner = ast.expanded_range(ts_code, before_close..before_close);
+        assert_eq!(&ts_code[close_inner.clone()], "\n  format() {}\n");
+        let close_block = ast.expanded_range(ts_code, close_inner);
+        assert_eq!(&ts_code[close_block], "{\n  format() {}\n}");
+
+        let after_close = before_close + 1;
+        let after_close_block = ast.expanded_range(ts_code, after_close..after_close);
+        assert_eq!(&ts_code[after_close_block], "{\n  format() {}\n}");
+    }
+
+    #[test]
+    fn expand_selection_skips_paragraph_that_crosses_ast_block_with_blank_line() {
+        let rust_code = "struct Foo {\n    a: i32,\n\n    b: i32,\n}\n";
+        let mut ast = AstEngine::new();
+        ast.set_lang(Lang::Rust);
+        ast.parse(rust_code);
+
+        // 在 `a` 前的空白处（无 word 命中），不应该选中跨了 `{` 的半截段落 `struct Foo {\n    a: i32,`
+        let pos = rust_code.find("a: i32").unwrap();
+        let s1 = ast.expanded_range(rust_code, pos..pos);
+        assert_eq!(&rust_code[s1.clone()], "a");
+        let s2 = ast.expanded_range(rust_code, s1);
+        assert_eq!(&rust_code[s2.clone()], "a: i32");
+        let s3 = ast.expanded_range(rust_code, s2);
+        // field_declaration 之后应直接扩到 `{ ... }` 内部或 `{ ... }` 块，而不是半截段落
+        assert!(!rust_code[s3].starts_with("struct Foo {\n"));
     }
 }
