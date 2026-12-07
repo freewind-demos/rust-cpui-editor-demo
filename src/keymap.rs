@@ -4,10 +4,12 @@
 //! - 支持可配置“跳转时同时选中”修饰键（Shift / Ctrl / Alt / Cmd / 关闭）；
 //! - 支持现场录制、清除、清空全部、冲突检测、恢复默认与本地持久化。
 
+use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use cpui::{Key, KeyCode, Shortcut};
+use serde::{Deserialize, Serialize};
 
 use crate::ast::{LanguageCapabilities, LanguageFeature};
 
@@ -518,6 +520,21 @@ impl Keymap {
         }
     }
 
+    /// 创建一个使用指定存储路径的快捷键表（供测试验证持久化往返）。
+    #[cfg(test)]
+    pub fn with_storage_path(path: PathBuf) -> Self {
+        let mut bindings: Vec<Option<Shortcut>> =
+            Action::ALL.iter().map(|a| a.default_shortcut()).collect();
+        let mut selection_modifier = Some(SelectionModifier::Shift);
+        load_into(&mut bindings, &mut selection_modifier, &path);
+        Keymap {
+            bindings,
+            selection_modifier,
+            recording: None,
+            storage_path: Some(path),
+        }
+    }
+
     /// 读取指定命令当前的快捷键绑定。
     pub fn get(&self, action: Action) -> Option<Shortcut> {
         self.bindings[action.index()]
@@ -610,7 +627,7 @@ impl Keymap {
             .collect()
     }
 
-    /// 把当前快捷键映射写入本地纯文本文件。
+    /// 把当前快捷键映射写入仓库根目录下的 `keymap.json`。
     fn save(&self) {
         let Some(ref path) = self.storage_path else {
             return;
@@ -618,68 +635,81 @@ impl Keymap {
         if let Some(parent) = path.parent() {
             let _ = fs::create_dir_all(parent);
         }
-        let mut out = String::from("# rust-cpui-editor-demo keymap v2\n");
-        let sel_val = self
-            .selection_modifier
-            .map(|m| m.id())
-            .unwrap_or("none");
-        out.push_str(&format!("@selectionModifier = {sel_val}\n"));
+        let mut bindings = BTreeMap::new();
         for (i, &action) in Action::ALL.iter().enumerate() {
-            let value = self.bindings[i]
-                .and_then(|s| s.to_text())
-                .unwrap_or_default();
-            out.push_str(&format!("{} = {}\n", action.id(), value));
+            let value = self.bindings[i].and_then(|s| s.to_text());
+            bindings.insert(action.id().to_string(), value);
         }
-        let _ = fs::write(path, out);
+        let payload = KeymapFile {
+            selection_modifier: self.selection_modifier.map(|m| m.id().to_string()),
+            bindings,
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&payload) {
+            let _ = fs::write(path, format!("{json}\n"));
+        }
     }
 }
 
-/// 定位用户配置目录下的 keymap_v2.txt。
-fn default_storage_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME")?;
-    Some(
-        PathBuf::from(home)
-            .join(".config")
-            .join("rust-cpui-editor-demo")
-            .join("keymap_v2.txt"),
-    )
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct KeymapFile {
+    selection_modifier: Option<String>,
+    bindings: BTreeMap<String, Option<String>>,
 }
 
-/// 从本地配置文件恢复自定义快捷键绑定与选择修饰键。
+fn is_repo_root(dir: &Path) -> bool {
+    dir.join("Cargo.toml").is_file() && dir.join("src").join("keymap.rs").is_file()
+}
+
+fn find_repo_root_from(start: &Path) -> Option<PathBuf> {
+    start
+        .ancestors()
+        .find(|dir| is_repo_root(dir))
+        .map(Path::to_path_buf)
+}
+
+/// 定位当前仓库根目录下的 `keymap.json`（优先沿工作目录 / 可执行文件向上找 `Cargo.toml`，兜底用编译期 `CARGO_MANIFEST_DIR`）。
+fn default_storage_path() -> Option<PathBuf> {
+    let root = std::env::current_dir()
+        .ok()
+        .and_then(|d| find_repo_root_from(&d))
+        .or_else(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| find_repo_root_from(&p))
+        })
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")));
+    Some(root.join("keymap.json"))
+}
+
+/// 从仓库内 `keymap.json` 恢复自定义快捷键绑定与选择修饰键。
 fn load_into(
     bindings: &mut [Option<Shortcut>],
     selection_modifier: &mut Option<SelectionModifier>,
-    path: &PathBuf,
+    path: &Path,
 ) {
     let Ok(content) = fs::read_to_string(path) else {
         return;
     };
-    for line in content.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let Some((id, val)) = line.split_once('=') else {
-            continue;
-        };
-        let id = id.trim();
-        let val = val.trim();
-        if id == "@selectionModifier" {
-            *selection_modifier = if val == "none" || val.is_empty() {
-                None
-            } else {
-                SelectionModifier::from_id(val)
-            };
-            continue;
-        }
-        let Some(action) = Action::from_id(id) else {
+    let Ok(parsed) = serde_json::from_str::<KeymapFile>(&content) else {
+        return;
+    };
+    *selection_modifier = parsed
+        .selection_modifier
+        .as_deref()
+        .and_then(SelectionModifier::from_id);
+    for (id, val) in parsed.bindings {
+        let Some(action) = Action::from_id(&id) else {
             continue;
         };
         let idx = action.index();
-        if val.is_empty() {
-            bindings[idx] = None;
-        } else if let Some(s) = Shortcut::parse(val) {
-            bindings[idx] = Some(s);
+        match val.as_deref().map(str::trim) {
+            None | Some("") => bindings[idx] = None,
+            Some(text) => {
+                if let Some(s) = Shortcut::parse(text) {
+                    bindings[idx] = Some(s);
+                }
+            }
         }
     }
 }
@@ -762,5 +792,34 @@ mod tests {
             km.match_with_shift(Shortcut::command('e'), PLAIN_CAPS),
             Some((Action::ExpandSelection, false))
         );
+    }
+
+    #[test]
+    fn storage_path_points_to_repo_keymap_json_and_round_trips() {
+        let path = default_storage_path().expect("应能解析仓库根目录 keymap.json");
+        assert_eq!(path.file_name().and_then(|s| s.to_str()), Some("keymap.json"));
+        assert!(
+            path.parent().is_some_and(is_repo_root),
+            "配置路径必须落在仓库根目录下: {path:?}"
+        );
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "rust-cpui-editor-demo-test-{}.json",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&temp_path);
+
+        let mut km = Keymap::with_storage_path(temp_path.clone());
+        let custom = Shortcut::command('k').shift();
+        km.set_at(Action::DuplicateLine.index(), Some(custom));
+        km.set_at(Action::OpenReplace.index(), None);
+        km.set_selection_modifier(Some(SelectionModifier::Alt));
+
+        let reloaded = Keymap::with_storage_path(temp_path.clone());
+        assert_eq!(reloaded.get(Action::DuplicateLine), Some(custom));
+        assert_eq!(reloaded.get(Action::OpenReplace), None);
+        assert_eq!(reloaded.selection_modifier, Some(SelectionModifier::Alt));
+
+        let _ = fs::remove_file(&temp_path);
     }
 }

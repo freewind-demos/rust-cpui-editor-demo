@@ -1987,6 +1987,8 @@ name = "rust-cpui-editor-demo"
 version = "0.1.0"
 dependencies = [
  "cpui",
+ "serde",
+ "serde_json",
  "syntect",
  "tree-sitter",
  "tree-sitter-bash",
