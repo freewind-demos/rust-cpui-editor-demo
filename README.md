@@ -1,76 +1,44 @@
 # rust-cpui-editor-demo
 
-基于 [cpui](https://github.com/DEEIX-AI/cpui) 0.1.4 的代码编辑器 demo：自绘编辑内核，全部编辑操作绑定到可录制、可清除、可修改的快捷键，带语法高亮与 AST 选区。
+## 简介
 
-## 运行
+基于 `cpui 0.1.4 + tree-sitter + tree-sitter-highlight + syntect` 实现的 IntelliJ IDEA 风格 Rust 桌面代码编辑器 Demo。
+
+本工程与最新 React 版 IDEA 风格编辑器及 `keyshorts/spec` 规范全面对齐：围绕 `ui.canvas(...).ime()` 自绘多光标编辑内核，完整实现 **33 条** IDEA 快捷键命令、4 条可逆导航栈（列光标 / AST 扩缩 / 外层括号 / 逐个匹配项）、多语言 Tree-sitter 真实语法树解析（高亮、结构化大纲 Outline、AST 扩选、非代码跳过括号匹配与保留注释格式化）、语言能力裁剪（纯文本模式自动屏蔽注释/大纲/格式化），以及内嵌 GotoLine、带选项查找替换栏、大纲过滤弹窗和可就地录制/冲突检测/持久化的快捷键设置面板。
+
+## 快速开始
+
+### 环境要求
+
+- Rust 1.90+（需联网下载 `cpui`、`tree-sitter`、`tree-sitter-highlight`、`syntect` 等依赖）
+
+### 运行
 
 ```bash
-cargo run
+cd rust-cpui-editor-demo
+cargo test
+cargo run --release
 ```
 
-首次编译会下载 cpui、tree-sitter、syntect 等依赖，需要联网。要求 Rust 1.90+（本机 1.96.1 已验证）。
+## 注意事项
 
-## 为什么自绘
+- 因为 `cpui 0.1.4` 内置 `textarea` 不暴露多光标、选区与语法着色能力，编辑区基于 `ui.canvas(...).ime()` 自绘并接入系统剪贴板与中文输入法组合态（`preedit`）。
+- 中文等输入法处于组合态（`preedit` 非空）时自动放行按键，不劫持候选词确认。
+- `Tab` 在 `cpui` 中固定用于全局焦点切换（由 `Context::move_focus()` 在每帧末尾消费），因此基础缩进/反缩进提供 `⌘T` / `⇧⌘T`。
+- 其余 33 条 IDEA 命令均可在右侧快捷键面板就地录制，或在顶部「快捷键」弹窗中录制、清除、清空全部、修改「跳转时同时选中」修饰键及恢复默认，配置自动保存到 `~/.config/rust-cpui-editor-demo/keymap_v2.txt`。
+- 切换到「纯文本」模式时，会自动裁剪注释（`⌘/`）、大纲（`⌘F12` / `⌃↑` / `⌃↓`）与格式化（`⌥⌘L`），不再拦截对应快捷键。
 
-cpui 0.1.4 的内置 `textarea` 只暴露 placeholder / width / multiline / password / read_only 等修饰，不公开键盘事件、光标位置、选区与多光标（其 `edit.rs` 里的 Cursor/选区是 `pub(crate)`）。因此编辑器内核基于 `ui.canvas(...).ime()` 自绘：canvas 负责逐段绘制文本与高亮，`ime()` 接收键盘输入与输入法，键盘状态从 `ui.input().shortcuts` 读取。
+## 教程
 
-## 已实现的功能
+1. **核心模块分工**
+   - `src/ast.rs`：基于 `tree-sitter` 支持 Rust / TypeScript(TSX) / JavaScript / Python / Go / Markdown / 纯文本，提供语言能力集 `LanguageCapabilities`、大纲提取（过滤 Markdown 围栏代码块内伪标题）、AST 逐层扩选、忽略注释/字符串的括号匹配以及保留注释的结构化格式化。
+   - `src/highlight.rs`：基于 `tree-sitter-highlight`（支持 TSX 与 Markdown 内联/围栏代码注入）提供 IntelliJ Light / Darcula 双套主题着色，并用 `syntect` 作为兜底。
+   - `src/keymap.rs`：33 条 IDEA 命令清单与分组、能力裁剪、可配置 `SelectionModifier`（Shift/Ctrl/Alt/Cmd/关闭）、精确匹配优先规则、冲突检测与持久化。
+   - `src/editor.rs`：纯状态机编辑内核，负责多光标规范化、IDEA Smart Home、全量行编辑、智能行注释、4 条可逆栈、GotoLine、大纲前后跳转、全篇同词高亮与支持大小写/全词匹配的查找替换。
+   - `src/sample.rs`：7 种模式开箱演示源码。
+   - `src/main.rs`：顶部状态与语言选择栏、内嵌 `GotoLineBar` 与 `SearchBar`、`Outline` 过滤跳转浮层、自绘编辑区画布（滚轮/滚动条、`Alt+Click` 增减光标、双击选词、拖拽选区、IME 组合态）以及右侧可就地录制快捷键面板与完整设置弹窗。
 
-| 分组 | 能力 |
-| --- | --- |
-| 基础编辑 | 键盘输入（含中文输入法）、退格、前向删除、换行、缩进、撤销/重做、复制/剪切/粘贴、全选；鼠标点击与拖拽定位选区 |
-| 语法高亮 | syntect 5.3.0，`base16-ocean.dark` 主题 |
-| 光标移动 | 行首/行尾/文件头/文件尾、左右上下、前一词/后一词（可连续跳） |
-| 行操作 | 删行、复制行、光标处拆行、合并相邻行、上方/下方插入行、与上行/下行交换 |
-| 同词高亮 | 选中词或光标下的词后，全文相同词一起高亮 |
-| AST 选区 | tree-sitter 0.27.2，沿语法树逐级扩大/缩减选区（词 → 节点 → 外层节点） |
-| 多光标 | 上/下方加列光标、选中所有同名、保留主光标；多光标同时编辑 |
-| IDEA 行扩缩 | 固定选区首端，只移动末端，向下扩一行 / 向上收一行，不累加第三个点 |
-| 括号跳转 | 跳到前一个括号、跳到配对括号 |
-| 查找替换 | 查找、查找下一个、替换、替换全部（命中全文高亮） |
-| 快捷键面板 | 每个操作可录制新键、清除绑定、直接改文本自动生效，全局作用于编辑器 |
-
-## 默认快捷键
-
-`mod` 在 macOS 是 Command，其它平台是 Ctrl。
-
-| 操作 | 默认键 | 操作 | 默认键 |
-| --- | --- | --- | --- |
-| 退格/前向删除/换行/缩进 | Backspace / Delete / Enter / mod-T | 撤销/重做 | mod-Z / mod-shift-Z |
-| 复制/剪切/粘贴/全选 | mod-C / mod-X / mod-V / mod-A | 左右上下 | 方向键 |
-| 行首/行尾 | Home / End | 文件头/文件尾 | mod-Home / mod-End |
-| 前一词/后一词 | mod-← / mod-→ | 删行 | mod-shift-D |
-| 复制当前行 | mod-D | 光标处拆行 | mod-Enter |
-| 合并相邻行 | mod-J | 上方/下方插入行 | mod-shift-Enter / mod-O |
-| 与上行/下行交换 | mod-alt-↑ / mod-alt-↓ | 高亮同词 | mod-H |
-| AST 扩大/缩减 | mod-] / mod-[ | 上/下方加光标 | mod-shift-alt-↑ / mod-shift-↓ |
-| 选中所有同名 | mod-shift-G | 保留主光标 | Escape |
-| 选区向下扩/向上收 | mod-shift-E / mod-E | 前一个括号 | mod-alt-P |
-| 配对括号 | F2 | 查找 | mod-F |
-| 查找下一个 | F3 | 替换 / 替换全部 | mod-R / mod-shift-R |
-| 快捷键面板 | F1 | | |
-
-所有绑定都可在快捷键面板里改。注意个别默认键位可能与编辑器输入习惯冲突（例如 mod-D 复制当前行），以面板实际显示为准，按需自行调整。
-
-Tab 是 cpui 的全局焦点切换键，自绘编辑区无法独占它，因此「插入缩进」默认绑到 mod-T。若把某操作重新录制成裸 Tab，按 Tab 会同时切换焦点，不建议这样做。
-
-## 语言支持
-
-- **语法高亮**（syntect）：Rust、JavaScript、TypeScript、Python。
-- **AST 选区**（tree-sitter）：Rust、JavaScript、TypeScript、Python，按语言加载对应 grammar。
-
-顶部工具栏的「语言: xxx」按钮循环切换。其余语言未接入，README 不作支持承诺。
-
-## 快捷键配置
-
-运行时内存配置，录制 / 清除 / 修改后立即生效；**不做持久化**，退出进程后恢复默认。需要长期保存可自行加序列化。
-
-录制时按 Escape 取消；录制状态下会忽略无修饰的纯字符键（那是文本输入），请按带修饰的组合键或功能键来录制。
-
-## 目录结构
-
-- `src/main.rs`：App 入口、UI 组装、事件分发、canvas 自绘
-- `src/editor.rs`：文本缓冲、光标/选区/多光标、全部编辑操作、撤销栈
-- `src/ast.rs`：tree-sitter 语言切换与 AST 选区扩大/缩减
-- `src/highlight.rs`：syntect 着色切片
-- `src/keymap.rs`：动作枚举与可配置快捷键表
+2. **关键设计原理**
+   - **4 条可逆交互栈**：列光标 `ColumnCaretAnchor`、AST 扩缩 `selection_history`、外层左括号 `bracket_history`（`⌘[` 压栈、`⇧⌘[` 出栈）与逐个选中匹配 `occurrence_history`（`⌃G` 压栈、`⌃⇧G` 出栈）各自独立维护并在普通移动/编辑后自动清理。
+   - **精确匹配优先于跳转扩选**：匹配按键时优先检查精确绑定（如 `⇧⌘[` 优先命中「内收左括号」），未命中再按当前配置的「跳转时同时选中」修饰键剥离匹配导航/括号跳转命令（如 `⇧⌘]` 命中「跳到匹配括号」并扩展选区）。
+   - **跳过非代码区域的括号与格式化**：先遍历 Tree-sitter 语法树收集注释与字符串区间（保留模板字符串和 f-string 插值表达式内的代码，并解析 Markdown 围栏代码子块），随后再执行括号匹配、外层括号回扫与结构化缩进格式化。
